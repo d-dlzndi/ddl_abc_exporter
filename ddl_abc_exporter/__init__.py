@@ -1,4 +1,6 @@
-"""Alembic exporter for Maya 2025 and standalone PySide6."""
+"""DDL Abc Exporter: batch Alembic export for Maya 2025 and standalone."""
+
+__version__ = "0.1.0"
 
 
 def show():

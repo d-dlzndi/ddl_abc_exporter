@@ -1,57 +1,89 @@
-"""Everything that needs a Maya scene, behind one small interface."""
+"""What the window needs from the Maya session it runs in, if any."""
 import os
 
-from .options import (ADVANCED_FLAGS, CALLBACKS, CURRENT_FRAME, RENDER_SETTINGS,
-                      TIME_SLIDER, AbcOptions, OptionsError, TimeRange, build_job)
+from . import maya_ops
+from .options import ADVANCED_FLAGS, CALLBACKS, AbcOptions
+from .settings import prune_descendants
 
 
 class StandaloneHost:
-    """No scene is open: options can be edited, scene values are unknown."""
+    """No scene is open here; a mayapy worker reads scenes when asked to."""
 
     in_maya = False
 
     def query_range(self, mode):
         return None
 
-    def default_directory(self):
-        return ""
+    def missing(self, objects):
+        return []
 
 
 class MayaHost:
     in_maya = True
 
     def __init__(self):
-        from maya import cmds, mel
+        from maya import cmds
         self.cmds = cmds
-        self.mel = mel
 
     def query_range(self, mode):
-        """(start, end) of a scene-driven mode, or None for START_END."""
-        cmds = self.cmds
-        if mode == CURRENT_FRAME:
-            now = cmds.currentTime(query=True)
-            return now, now
-        if mode == RENDER_SETTINGS:
-            return (cmds.getAttr("defaultRenderGlobals.startFrame"),
-                    cmds.getAttr("defaultRenderGlobals.endFrame"))
-        if mode == TIME_SLIDER:
-            return (cmds.playbackOptions(query=True, minTime=True),
-                    cmds.playbackOptions(query=True, maxTime=True))
-        return None
+        return maya_ops.query_range(mode)
+
+    def missing(self, objects):
+        return [o for o in objects if not self.cmds.objExists(o)]
+
+    # -- scene ------------------------------------------------------------
+
+    def scene_path(self):
+        return self.cmds.file(query=True, sceneName=True)
+
+    def workspace(self):
+        return self.cmds.workspace(query=True, rootDirectory=True)
 
     def default_directory(self):
+        rule = self.cmds.workspace(fileRuleEntry="alembicCache") or "cache/alembic"
+        return self.cmds.workspace(expandName=rule)
+
+    def scene_for_background(self, folder):
+        """A file on disk that matches the open scene, unsaved changes included.
+
+        An unmodified scene is used as it is. Otherwise a copy is written to
+        ``folder``; the open scene keeps its name and its unsaved state.
+        """
         cmds = self.cmds
-        rule = cmds.workspace(fileRuleEntry="alembicCache") or "cache/alembic"
-        return cmds.workspace(expandName=rule)
+        path = self.scene_path()
+        if path and os.path.isfile(path) and not cmds.file(query=True, modified=True):
+            return path
+        kind = (cmds.file(query=True, type=True) or ["mayaBinary"])[0]
+        if kind not in ("mayaAscii", "mayaBinary"):
+            kind = "mayaBinary"
+        copy = os.path.join(str(folder), "scene" + (".ma" if kind == "mayaAscii" else ".mb"))
+        return cmds.file(copy, exportAll=True, preserveReferences=True, type=kind, force=True)
 
     def add_scene_listener(self, callback):
-        events = ("timeChanged", "playbackRangeChanged", "SceneOpened", "NewSceneOpened")
+        events = ("timeChanged", "playbackRangeChanged", "SceneOpened",
+                  "NewSceneOpened", "SceneSaved")
         return [self.cmds.scriptJob(event=(e, callback)) for e in events]
 
     def remove_scene_listener(self, jobs):
         for job in jobs:
             if self.cmds.scriptJob(exists=job):
                 self.cmds.scriptJob(kill=job, force=True)
+
+    # -- selection --------------------------------------------------------
+
+    def selection(self):
+        """Selected transforms. Shapes and components count as their transform."""
+        cmds = self.cmds
+        found = []
+        for node in cmds.ls(selection=True, long=True, objectsOnly=True) or []:
+            if cmds.objectType(node, isAType="transform"):
+                found.append(node)
+            elif cmds.objectType(node, isAType="shape"):
+                found += cmds.listRelatives(node, parent=True, fullPath=True) or []
+        return prune_descendants(found)
+
+    def select(self, objects):
+        self.cmds.select([o for o in objects if self.cmds.objExists(o)], replace=True)
 
     def channel_box_attributes(self):
         """Long names of the attributes selected in the main Channel Box."""
@@ -73,28 +105,28 @@ class MayaHost:
                         break
         return found
 
+    # -- options ----------------------------------------------------------
+
     def native_options(self):
-        """The options last used in Maya's own Alembic export dialog."""
+        """The options last used in Maya's own Alembic export dialog.
+
+        Pre-roll is left out: Maya stores an absolute frame, which has no
+        meaning for items with their own ranges.
+        """
         def get(name, default):
             var = "Alembic_export" + name
-            return self.cmds.optionVar(query=var) if self.cmds.optionVar(exists=var) else default
-
-        def get_list(name, default):
-            value = get(name, default)
-            return list(value) if isinstance(value, (list, tuple)) else [value]
-
-        columns = [get_list(name, default) for name, default in (
-            ("CacheTimeRanges", TIME_SLIDER), ("Starts", 1.0), ("Ends", 24.0),
-            ("EvaluateEverys", 1.0), ("EnableFrameRelativeSamples", 0),
-            ("LowFrameRelativeSamples", -0.2), ("HighFrameRelativeSamples", 0.2))]
-        ranges = [TimeRange(int(m), s, e, st, bool(on), lo, hi)
-                  for m, s, e, st, on, lo, hi in zip(*columns)]
+            if not self.cmds.optionVar(exists=var):
+                return default
+            value = self.cmds.optionVar(query=var)
+            if isinstance(value, (list, tuple)):  # one value per time range
+                return value[0] if value else default
+            return value
 
         options = AbcOptions(
-            ranges=ranges or [TimeRange()],
-            preRoll=bool(get("EnablePreRoll", 0)),
-            preRollStart=get("PreRollStartFrame", 0.0),
-            preRollStep=get("PreRollStep", 1.0),
+            step=get("EvaluateEverys", 1.0),
+            sampleEnabled=bool(get("EnableFrameRelativeSamples", 0)),
+            sampleLow=get("LowFrameRelativeSamples", -0.2),
+            sampleHigh=get("HighFrameRelativeSamples", 0.2),
             attrs=[a for a in get("Attr", "").split(",") if a],
             attrPrefixes=[a for a in get("AttrPrefix", "").split(",") if a],
         )
@@ -105,20 +137,6 @@ class MayaHost:
         for name, _, _ in CALLBACKS:
             setattr(options, name, get(name[0].upper() + name[1:], ""))
         return options
-
-    def export_selection(self, options, file_path):
-        """Export the current selection. Returns the job string that was run."""
-        cmds = self.cmds
-        roots = cmds.ls(selection=True, long=True) or []
-        if not roots:
-            raise OptionsError("선택된 오브젝트가 없습니다. Maya에서 먼저 선택해 주세요.")
-        job = build_job(options, file_path, roots)
-        if not cmds.pluginInfo("AbcExport", query=True, loaded=True):
-            cmds.loadPlugin("AbcExport", quiet=True)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        print(f"AbcExport {'-verbose ' if options.verbose else ''}-j {job}")
-        cmds.AbcExport(jobArg=job, verbose=options.verbose)
-        return job
 
 
 def detect_host():

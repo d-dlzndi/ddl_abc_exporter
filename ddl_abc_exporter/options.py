@@ -9,11 +9,13 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 from typing import List
 
-# Cache time range modes. Values match the Alembic_exportCacheTimeRanges optionVar.
+# Frame range modes. Values match the Alembic_exportCacheTimeRanges optionVar.
 RENDER_SETTINGS = 1
 TIME_SLIDER = 2
 START_END = 3
 CURRENT_FRAME = 4
+MODE_LABELS = {START_END: "Start/End", TIME_SLIDER: "Time Slider",
+               RENDER_SETTINGS: "Render settings", CURRENT_FRAME: "Current frame"}
 
 # (field name, UI label, AbcExport job flag) in the order Maya shows them.
 # "verbose" is a flag of the command itself, not of the job.
@@ -46,24 +48,19 @@ class OptionsError(ValueError):
 
 
 @dataclass
-class TimeRange:
-    mode: int = TIME_SLIDER
-    # For modes other than START_END these are the last values read from a scene.
-    start: float = 1.0
-    end: float = 24.0
+class AbcOptions:
+    """Options shared by every item. Defaults are Maya's factory settings.
+
+    Pre-roll starts a number of frames before each item's own first frame
+    (Maya's dialog uses one absolute frame), so it works for any range.
+    """
+
     step: float = 1.0
     sampleEnabled: bool = False
     sampleLow: float = -0.2
     sampleHigh: float = 0.2
-
-
-@dataclass
-class AbcOptions:
-    """Defaults are Maya's factory settings."""
-
-    ranges: List[TimeRange] = field(default_factory=lambda: [TimeRange()])
     preRoll: bool = False
-    preRollStart: float = 0.0
+    preRollFrames: float = 10.0
     preRollStep: float = 1.0
     attrs: List[str] = field(default_factory=list)
     attrPrefixes: List[str] = field(default_factory=list)
@@ -91,13 +88,19 @@ class AbcOptions:
     @classmethod
     def from_dict(cls, data):
         known = {f.name for f in fields(cls)}
-        range_keys = {f.name for f in fields(TimeRange)}
-        values = {k: v for k, v in data.items() if k in known}
-        ranges = [
-            TimeRange(**{k: v for k, v in r.items() if k in range_keys})
-            for r in values.pop("ranges", [])
-        ]
-        return cls(ranges=ranges or [TimeRange()], **values)
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+    def validate(self):
+        """Raise OptionsError if AbcExport would reject these options."""
+        if self.step <= 0:
+            raise OptionsError("Step은 0보다 커야 합니다.")
+        if self.sampleEnabled:
+            if not -self.step <= self.sampleLow <= 0:
+                raise OptionsError("Frame relative sample의 Low는 -Step ~ 0 사이여야 합니다.")
+            if not 0 <= self.sampleHigh <= self.step:
+                raise OptionsError("Frame relative sample의 High는 0 ~ Step 사이여야 합니다.")
+        if self.preRoll and (self.preRollFrames <= 0 or self.preRollStep <= 0):
+            raise OptionsError("Pre-Roll의 Start와 Step은 0보다 커야 합니다.")
 
 
 def fmt(value):
@@ -113,75 +116,35 @@ def pre_roll_end(start, first_frame, step):
     return start + (math.ceil((first_frame - start) / step - 1e-9) - 1) * step
 
 
-def adjust_overlaps(ranges, index):
-    """Trim or drop the ranges that overlap ranges[index].
-
-    Returns a new list; the inputs are not modified. Trimmed ranges become
-    START_END because they no longer match the scene value they came from.
-    """
-    cur = ranges[index]
-    before, after = [], []
-    for r in ranges[:index]:
-        if r.start >= cur.start:
-            continue
-        if r.end >= cur.start:
-            end = pre_roll_end(r.start, cur.start, r.step)
-            r = TimeRange(**{**asdict(r), "end": end, "mode": START_END})
-        before.append(r)
-    for r in ranges[index + 1:]:
-        if r.end <= cur.end:
-            continue
-        if r.start <= cur.end:
-            # Mirror image of pre_roll_end: step backwards from the range end.
-            start = -pre_roll_end(-r.end, -cur.end, r.step)
-            r = TimeRange(**{**asdict(r), "start": start, "mode": START_END})
-        after.append(r)
-    return before + [cur] + after
-
-
 def _quote(text):
     escaped = text.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
-def build_job(options, file_path, roots):
+def build_job(options, start, end, file_path, roots):
     """Return the string for ``cmds.AbcExport(jobArg=...)``.
 
     ``roots`` must be explicit: AbcExport writes the entire scene when no
-    -root is given, which is never what an "export selection" wants.
+    -root is given, which is never what an item wants.
     """
+    options.validate()
     if not roots:
-        raise OptionsError("export할 오브젝트가 없습니다.")
-    if not file_path:
-        raise OptionsError("파일 경로가 없습니다.")
+        raise OptionsError("Object가 없습니다.")
+    if start > end:
+        raise OptionsError(f"Frame Range의 시작이 끝보다 큽니다: {fmt(start)}-{fmt(end)}")
 
     args = []
-    first = options.ranges[0].start
     if options.preRoll:
-        if options.preRollStep <= 0:
-            raise OptionsError("Pre-Roll Step은 0보다 커야 합니다.")
-        if options.preRollStart >= first:
-            raise OptionsError("Pre-Roll Start는 첫 번째 캐시 프레임보다 앞이어야 합니다.")
-        end = pre_roll_end(options.preRollStart, first, options.preRollStep)
-        args += ["-frameRange", fmt(options.preRollStart), fmt(end),
+        first = start - options.preRollFrames
+        last = pre_roll_end(first, start, options.preRollStep)
+        args += ["-frameRange", fmt(first), fmt(last),
                  "-step", fmt(options.preRollStep), "-preRoll"]
-
-    for r in options.ranges:
-        label = f"{fmt(r.start)}-{fmt(r.end)}"
-        if r.start > r.end:
-            raise OptionsError(f"[{label}] Start가 End보다 큽니다.")
-        if r.step <= 0:
-            raise OptionsError(f"[{label}] Step은 0보다 커야 합니다.")
-        args += ["-frameRange", fmt(r.start), fmt(r.end)]
-        if r.step != 1:
-            args += ["-step", fmt(r.step)]
-        if r.sampleEnabled:
-            if not -r.step <= r.sampleLow <= 0:
-                raise OptionsError(f"[{label}] Low는 -Step ~ 0 사이여야 합니다.")
-            if not 0 <= r.sampleHigh <= r.step:
-                raise OptionsError(f"[{label}] High는 0 ~ Step 사이여야 합니다.")
-            for sample in (r.sampleLow, 0, r.sampleHigh):
-                args += ["-frameRelativeSample", fmt(sample)]
+    args += ["-frameRange", fmt(start), fmt(end)]
+    if options.step != 1:
+        args += ["-step", fmt(options.step)]
+    if options.sampleEnabled:
+        for sample in (options.sampleLow, 0, options.sampleHigh):
+            args += ["-frameRelativeSample", fmt(sample)]
 
     for attr in options.attrs:
         args += ["-attr", re.sub(r"\W", "_", attr, flags=re.ASCII)]

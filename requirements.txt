@@ -1,0 +1,3 @@
+PySide6-Essentials==6.9.2
+PyQtDarkTheme-fork==2.3.6
+pyinstaller==6.22.3
