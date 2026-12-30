@@ -16,11 +16,9 @@ def check(say):
     from maya import cmds
     from PySide6 import QtTest
     import ddl_abc_exporter
-    from ddl_abc_exporter import window as module
 
     folder = Path(tempfile.mkdtemp(prefix="ddl_check_"))
-    module.PREFS_FILE = folder / "prefs.json"
-    module.ExporterWindow.__init__.__defaults__ = (None, module.PREFS_FILE)
+    os.environ["USERPROFILE"] = str(folder)  # keeps the user's own preferences out
 
     def wait(condition):
         end = time.time() + 50
@@ -35,6 +33,8 @@ def check(say):
     cmds.polySphere(name="body")
     cmds.playbackOptions(minTime=2, maxTime=6)
 
+    loaded = lambda: cmds.pluginInfo("AbcExport", query=True, loaded=True)
+    loaded_before = loaded()
     window = ddl_abc_exporter.show()
     warnings = []
     window._warn = warnings.append
@@ -55,7 +55,22 @@ def check(say):
     assert cmds.ls(selection=True) == ["body"]
     window._host.channel_box_attributes()
 
+    usable, detail = window._host.plugin_status()
+    assert usable, detail
+    assert loaded() == loaded_before, "opening the window must not load the plug-in"
+    say("plug-in loaded before:", loaded_before)
+    if loaded_before:
+        cmds.unloadPlugin("AbcExport")  # exporting has to load it
+        assert window._host.plugin_status()[0]
+    cmds.optionVar(intValue=("Alembic_exportWorldSpace", 1))
+    window._load_maya_options()
+    assert window.options.options().worldSpace
+    window.options.callbacks["perFrameCallbackPython"].setText("import time; time.sleep(0.15)")
+
     for mode in (window.local, window.background):
+        frames = set()
+        listen = window._on_frame
+        window._on_frame = lambda e, listen=listen: (frames.add(e["frame"]), listen(e))
         mode.setChecked(True)
         for old in (folder / "abc").glob("*.abc"):
             old.unlink()
@@ -67,7 +82,10 @@ def check(say):
         assert states == ["Done", "Done"], window.log_view.toPlainText()
         files = sorted(p.name for p in (folder / "abc").glob("*"))
         assert files == ["abc_export.json", "v01_body.abc", "v01_hand.abc"], files
-        say(kind, "OK")
+        assert len(frames) >= 3, frames
+        window._on_frame = listen
+        assert window.bar.value() == 1000, window.bar.format()
+        say(kind, "OK", window.bar.format())
     assert cmds.file(query=True, sceneName=True) == ""
     assert cmds.file(query=True, modified=True)
     assert cmds.currentTime(query=True) == 5
@@ -75,6 +93,17 @@ def check(say):
     window.grab().save(os.environ["DDL_CHECK_LOG"] + ".png")
     window.close()
     assert not window.isVisible() and not window._listeners
+    assert (folder / ".ddl_abc_exporter" / "settings.json").is_file()
+
+    old = {n: m for n, m in sys.modules.items() if n.startswith("ddl_abc_exporter.")}
+    again = ddl_abc_exporter.show()
+    assert again is not window and again.isVisible()
+    stale = [n for n, m in old.items() if sys.modules.get(n) is m]
+    assert not stale, stale
+    current = sys.modules["ddl_abc_exporter.window"]
+    assert type(again) is current.ExporterWindow
+    assert current.maya_ops is sys.modules["ddl_abc_exporter.maya_ops"]
+    again.close()
     say("MAYA GUI OK")
 
 

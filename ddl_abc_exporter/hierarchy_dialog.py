@@ -1,55 +1,38 @@
-"""Pick objects from a scene that is read by a background mayapy."""
+"""Pick objects from the scene of a MayaSession."""
 import os
 import time
 
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt
 
-from .runs import BackgroundRun, release
 from .settings import prune_descendants
 
-_cache = {}  # scene path -> (file stamp, node paths)
-
-
-def _stamp(scene):
-    info = os.stat(scene)
-    return info.st_mtime_ns, info.st_size
-
-
-def cached_nodes(scene):
-    """Node paths of an already loaded, unchanged scene, or None."""
-    stamp, nodes = _cache.get(scene, (None, None))
-    try:
-        return nodes if stamp == _stamp(scene) else None
-    except OSError:
-        return None
-
-
 class HierarchyDialog(QtWidgets.QDialog):
-    """Reads the scene (cancellable) unless cached, then shows its tree.
+    """Shows the scene's tree, first opening the scene if the session has not.
 
-    After accept(), ``objects`` holds the checked paths.
+    Cancelling while it opens ends the session. After accept(), ``objects``
+    holds the checked paths.
     """
 
-    def __init__(self, scene, item, used_by, parent=None):
+    def __init__(self, session, scene, item, used_by, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Scene Hierarchy - {os.path.basename(scene)}")
         self.objects = []
+        self._session = session
         self._scene, self._item, self._used_by = scene, item, used_by
-        self._run = None
         self._nodes = {}
         self._pages = QtWidgets.QStackedLayout(self)
         self._pages.addWidget(self._loading_page())
         self._pages.addWidget(self._tree_page())
         self._timer = QtCore.QTimer(self, interval=1000)
         self._timer.timeout.connect(self._tick)
-        self.finished.connect(self._cancel_run)
+        self.finished.connect(self._leave)
         self.resize(560, 600)
-        nodes = cached_nodes(scene)
-        if nodes is None:
-            self.load()
+        session.event.connect(self._on_event)
+        if session.is_current(scene):
+            self._show_nodes(session.nodes)
         else:
-            self._show_nodes(nodes)
+            self.load(again=False)
 
     # -- loading ----------------------------------------------------------
 
@@ -78,41 +61,34 @@ class HierarchyDialog(QtWidgets.QDialog):
         layout.addStretch(1)
         return page
 
-    def load(self):
-        self._cancel_run()
+    def load(self, again=True):
+        """Open the scene, or join in if it is being opened already."""
         self._pages.setCurrentIndex(0)
         self.bar.setRange(0, 0)
-        self.step.setText("1 / 2   mayapy를 시작하는 중...")
-        self._began = time.time()
-        self._tick()
-        self._timer.start()
-        # Taken before reading, so a save during the load invalidates the result.
-        self._stamp = _stamp(self._scene)
-        self._run = BackgroundRun({"command": "hierarchy", "scene": self._scene}, self)
-        self._run.event.connect(self._on_event)
-        self._run.start()
+        self.step.setText("Scene을 여는 중...")
+        if again or not self._session.is_opening(self._scene):
+            self._session.open(self._scene)
+        if self._session.busy:  # it may have failed right away
+            self._tick()
+            self._timer.start()
 
     def _tick(self):
-        self.elapsed.setText(f"Elapsed: {int(time.time() - self._began)}s")
+        self.elapsed.setText(f"Elapsed: {int(time.time() - self._session.began)}s")
 
     def _on_event(self, event):
-        if event["event"] == "opening":
-            self.step.setText("2 / 2   Scene을 여는 중...")
-        elif event["event"] == "finished":
-            nodes = self._run.result()
-            _cache[self._scene] = (self._stamp, nodes)
+        if event["event"] == "opened":
             self._timer.stop()
-            self._show_nodes(nodes)
+            self._show_nodes(self._session.nodes)
         elif event["event"] == "fatal":
             self._timer.stop()
             self.bar.setRange(0, 1)
             self.step.setText(f"Failed: {event['message']}")
 
-    def _cancel_run(self):
+    def _leave(self):
         self._timer.stop()
-        if self._run:
-            release(self._run)
-            self._run = None
+        self._session.event.disconnect(self._on_event)
+        if self._session.busy:
+            self._session.close()
 
     # -- tree -------------------------------------------------------------
 
@@ -134,8 +110,8 @@ class HierarchyDialog(QtWidgets.QDialog):
         self.tree.itemChanged.connect(self._update_button)
         layout.addWidget(self.tree, 1)
         reload = QtWidgets.QPushButton("Reload")
-        reload.setToolTip("Scene을 처음부터 다시 읽습니다. Reference 파일이 바뀌었을 때 사용하세요.")
-        reload.clicked.connect(self.load)
+        reload.setToolTip("Scene을 처음부터 다시 읽습니다.")
+        reload.clicked.connect(lambda: self.load())
         close = QtWidgets.QPushButton("Cancel")
         close.clicked.connect(self.reject)
         self.replace = QtWidgets.QPushButton("Replace Objects")

@@ -94,6 +94,19 @@ class AbcSettings:
                 raise OptionsError(f"{label} Frame Range의 시작이 끝보다 큽니다.")
 
 
+def save_options(path, options):
+    """Write the shared options alone, without scene, folder or items."""
+    write_json(path, {"version": VERSION, "options": options.to_dict()})
+
+
+def load_options(path):
+    """Shared options from an options file or a whole Abc Settings file."""
+    try:
+        return AbcOptions.from_dict(json.loads(Path(path).read_text(encoding="utf-8"))["options"])
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Common Options가 들어 있지 않은 파일입니다.") from error
+
+
 def write_json(path, data):
     """Write through a temporary file so a failure cannot truncate the original."""
     path = Path(path)

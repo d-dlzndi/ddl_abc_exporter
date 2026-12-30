@@ -6,7 +6,7 @@ ROOT=$(pwd -W); LOGS=$(cygpath -m "$(mktemp -d)"); PY=.venv/Scripts/python
 MAYA="${MAYA_LOCATION:-C:/Program Files/Autodesk/Maya2025}/bin/maya.exe"
 $PY -m unittest discover -s tests -p test_core.py > "$LOGS/core" 2>&1 & core=$!
 pids=""
-for name in test_export_continues_after_failure test_stop_and_kill test_unreadable_scene test_hierarchy; do
+for name in test_export_continues_after_failure test_stop_and_kill test_unreadable_scene test_one_scene_for_everything test_worker_crash; do
     $PY -m unittest tests.test_background.BackgroundTest.$name > "$LOGS/$name" 2>&1 &
     pids="$pids $!"
 done
@@ -18,7 +18,7 @@ failed=0
 for pid in $core $pids; do wait $pid || failed=1; done
 wait $gui
 grep -q "MAYA GUI OK" "$LOGS/gui" || failed=1
-for log in core test_export_continues_after_failure test_stop_and_kill test_unreadable_scene test_hierarchy gui; do
+for log in core test_export_continues_after_failure test_stop_and_kill test_unreadable_scene test_one_scene_for_everything test_worker_crash gui; do
     echo "== $log"; tail -${LINES_SHOWN:-25} "$LOGS/$log"
 done
 echo "logs: $LOGS"

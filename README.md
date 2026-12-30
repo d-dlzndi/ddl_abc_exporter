@@ -15,6 +15,8 @@ import ddl_abc_exporter
 ddl_abc_exporter.show()
 ```
 
+창을 새로 열 때마다 디스크의 최신 코드를 다시 불러오므로, 업데이트한 뒤 Maya를 다시 시작하지 않아도 됩니다. 이미 열린 창이 있으면 그 창을 앞으로 가져오기만 합니다.
+
 1. Export Folder와 Prefix/Suffix를 정합니다.
 2. Maya에서 Object를 선택하고 `+ Add Item from Selection`을 누른 뒤 Name과 Frame Range를 정합니다. Item마다 반복합니다.
 3. Export Mode를 고르고 `Export Checked` 또는 `Export All`을 누릅니다.
@@ -30,7 +32,17 @@ export할 때 설정이 Export Folder의 `abc_export.json`에 저장됩니다.
 
 Maya 2025가 설치된 PC에서 `DDL_Abc_Exporter.exe`를 실행하고 `abc_export.json`을 엽니다. 필요하면 Scene File이나 Prefix/Suffix를 바꾸고 export합니다. Scene에서 이름이 바뀐 Object는 `Load Scene Hierarchy...`로 다시 지정합니다.
 
+새 Item은 `+ Add Item`으로 추가하고, `Load Scene Hierarchy...`에서 Object를 고릅니다.
+
+Scene은 한 번만 열고 Hierarchy와 export가 이어서 씁니다. Scene File 옆에서 열린 상태를 확인하고, 미리 열거나(Load) 닫을(Unload) 수 있습니다. 연 뒤에 Scene이나 Reference 파일이 바뀌면 다음 작업 때 자동으로 다시 엽니다.
+
 mayapy를 찾지 못하면 환경 변수 `DDL_MAYAPY`에 `mayapy.exe`의 전체 경로를 지정합니다.
+
+## 메뉴
+
+- **Options**: Common Options만 따로 불러오기/저장하기, Maya의 Alembic export 옵션 가져오기, 기본값으로 되돌리기
+- **Help**: 사용법, 옵션 설명, AbcExport 플러그인 문제 해결
+- 오른쪽 위에 AbcExport 플러그인을 쓸 수 있는지 표시됩니다.
 
 ## 동작 참고
 

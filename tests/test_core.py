@@ -16,8 +16,10 @@ from ddl_abc_exporter import window as window_module
 from ddl_abc_exporter.host import StandaloneHost
 from ddl_abc_exporter.options import (START_END, TIME_SLIDER, AbcOptions, OptionsError,
                                       build_job, pre_roll_end)
+from ddl_abc_exporter.help_dialog import HelpDialog
+from ddl_abc_exporter.maya_install import options_from_option_vars, read_option_vars
 from ddl_abc_exporter.settings import (AbcSettings, ExportItem, item_name_for,
-                                       prune_descendants)
+                                       load_options, prune_descendants, save_options)
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
@@ -111,6 +113,36 @@ class LogicTest(unittest.TestCase):
                     AbcSettings.load(path)
 
 
+    def test_option_files(self):
+        options = AbcOptions(step=2, attrs=["a"], worldSpace=True)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "o.json")
+            save_options(path, options)
+            self.assertEqual(load_options(path), options)
+            AbcSettings(options=options).save(path)  # a whole settings file works too
+            self.assertEqual(load_options(path), options)
+            for bad in ("[]", "{}", '{"options": {"step": "x"}}', '{"options": {"attrs": [1]}}'):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_options(path)
+
+    def test_maya_prefs(self):
+        text = """optionVar
+ -sv "Alembic_exportAttr" "shop,vray"
+ -fa "Alembic_exportEvaluateEverys"
+ -fva "Alembic_exportEvaluateEverys" 0.5
+ -fva "Alembic_exportEvaluateEverys" 2
+ -iva "Alembic_exportEnableFrameRelativeSamples" 1
+ -fva "Alembic_exportLowFrameRelativeSamples" -0.4
+ -sv "Alembic_exportPostJobCallbackMel" "print \\"a\\\\n\\";"
+ -iv "Alembic_exportUVWrite" 1
+ -iv "Alembic_exportWriteUVSets" 0
+ -iv "somethingElse" 1;"""
+        self.assertEqual(options_from_option_vars(read_option_vars(text)), AbcOptions(
+            step=0.5, sampleEnabled=True, sampleLow=-0.4, attrs=["shop", "vray"], uvWrite=True,
+            postJobCallbackMel='print "a\\n";'))
+
+
 class WindowTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -173,6 +205,18 @@ class WindowTest(unittest.TestCase):
         w._add_item()
         self.assertEqual(len(self.warnings), 1)
 
+    def test_standalone_add(self):
+        w = self.window = self.make(StandaloneHost())
+        w._add_empty_item()
+        w._add_empty_item()
+        QtTest.QTest.keyClicks(w.name, "body")  # replaces the selected name
+        self.assertEqual([r[:3] for r in self.rows()],
+                         [["item", "0", "1-24 (Time Slider)"], ["body", "0", "1-24 (Time Slider)"]])
+        self.assertTrue(w.detail.isEnabled())
+        w.folder.setText("D:/x")
+        w.export_all.click()
+        self.assertIn("Object가 없습니다", self.warnings[0])
+
     def test_check_cell(self):
         w = self.window
         w._add_item()
@@ -228,6 +272,37 @@ class WindowTest(unittest.TestCase):
             setattr(options, name, True if name in panel.flags else name)
         panel.set_options(options)
         self.assertEqual(panel.options(), options)
+
+    def test_missing_plugin(self):
+        w = self.window
+        w._add_item()
+        w.folder.setText(self.folder.as_posix())
+        self.assertIn("AbcExport", w.plugin_button.text())
+        self.host.plugin_status = lambda: (False, "nowhere")
+        w.export_all.click()
+        self.assertIsNone(w._run)
+        self.assertIn("nowhere", self.warnings[0])
+        self.assertIn("Not found", w.plugin_button.text())
+
+    def test_progress(self):
+        w = self.window
+        w._add_item()
+        w._add_item()
+        w._run_items, w._began, w._stage, w._frame = w._settings.items, 0, "x", ""
+        w._ranges, w._fraction = [(1, 90), (1, 10)], [0.0, 0.0]
+        w._on_event({"event": "progress", "index": 0, "frame": 46})
+        self.assertEqual(w.bar.value(), 450)
+        self.assertIn("frame 46 / 90", w.bar.format())
+        w._on_event({"event": "item", "index": 0, "status": "Done", "seconds": 1})
+        self.assertEqual(w.bar.value(), 900)
+        self.assertTrue(w.bar.format().startswith("90%   1 / 2"))
+
+    def test_help(self):
+        dialog = HelpDialog()
+        self.assertEqual([dialog.topics.item(y).text() for y in range(dialog.topics.count())],
+                         ["사용법", "Common Options", "AbcExport 플러그인"])
+        dialog.topics.setCurrentRow(1)
+        self.assertIn("Write Face Sets", dialog.view.toPlainText())
 
     def test_prefs(self):
         self.window.options.flags["worldSpace"].setChecked(True)

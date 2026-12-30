@@ -13,10 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6 import QtTest, QtWidgets
 
 from ddl_abc_exporter import window as window_module
-from ddl_abc_exporter.hierarchy_dialog import HierarchyDialog, cached_nodes
+from ddl_abc_exporter.hierarchy_dialog import HierarchyDialog
 from ddl_abc_exporter.host import StandaloneHost
 from ddl_abc_exporter.options import START_END, TIME_SLIDER, AbcOptions
-from ddl_abc_exporter.runs import find_mayapy
+from ddl_abc_exporter.maya_install import find_mayapy
+from ddl_abc_exporter.session import MayaSession
 from ddl_abc_exporter.settings import AbcSettings, ExportItem
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -98,7 +99,8 @@ class BackgroundTest(unittest.TestCase):
         window, cache = self.make("stop", items, perFrameCallbackPython=slow)
         (cache / "final_a.abc").write_bytes(b"old")
         window.export_all.click()
-        self.wait(lambda: self.states(window)[0] == "Exporting")
+        self.wait(lambda: "frame 3 / 6" in window.bar.format())
+        self.assertIn("11%", window.bar.format())  # 2 of 18 frames
         window.stop_button.click()
         self.wait(lambda: window._run is None)
         self.assertEqual(self.states(window), ["Done", "Skipped", "Skipped"])
@@ -106,11 +108,13 @@ class BackgroundTest(unittest.TestCase):
         (cache / "final_a.abc").write_bytes(b"old")
         window.export_all.click()
         self.wait(lambda: self.states(window)[0] == "Exporting" and list(cache.glob(".*.abc")))
+        self.assertIn("Loaded", window.scene_status.text())
         window.stop_button.click()
         began = time.time()
         window.stop_button.click()
         self.assertLess(time.time() - began, 3)
         self.assertIsNone(window._run)
+        self.assertIn("Not loaded", window.scene_status.text())
         self.assertEqual(self.states(window), ["Skipped"] * 3)
         self.assertEqual((cache / "final_a.abc").read_bytes(), b"old")
         self.assertEqual(list(cache.glob(".*.abc")), [])
@@ -123,19 +127,35 @@ class BackgroundTest(unittest.TestCase):
         window.export_all.click()
         self.wait(lambda: window._run is None)
         self.assertEqual(self.states(window), ["Failed"])
+        self.assertIn("Failed", window.scene_status.text())
 
-    def test_hierarchy(self):
-        item = ExportItem("x", ["|char|hand", "|char|sword"])
-        dialog = HierarchyDialog(self.scene, item, {"|char|body": ["몸"]})
-        run = dialog._run
+    def test_one_scene_for_everything(self):
+        window, cache = self.make("shared", [
+            ExportItem("x", ["|char|hand", "|char|sword"], START_END, 1, 4),
+            ExportItem("y", ["|char|body"], START_END, 1, 4)])
+        session = window._session
+        opened = []
+        session.event.connect(
+            lambda e: opened.append(1) if e["event"] == "opening" else None)
+        self.assertIn("Not loaded", window.scene_status.text())
+
+        # cancelling the load from the card
+        window.scene_button.click()
+        self.assertEqual(window.scene_button.text(), "Cancel")
+        self.assertIn("Loading", window.scene_status.text())
+        window.scene_button.click()
+        self.assertFalse(session.is_running())
+
+        # cancelling it from the dialog
+        item = window._settings.items[0]
+        dialog = HierarchyDialog(session, self.scene, item, {})
         dialog.show()
-        self.wait(run.is_running)
         dialog.cancel.click()
-        self.assertFalse(run.is_running())
-        self.assertFalse(run.folder.exists())
-        self.assertIsNone(cached_nodes(self.scene))
+        self.assertFalse(session.is_running())
+        self.assertIn("Not loaded", window.scene_status.text())
+        opened.clear()
 
-        dialog = HierarchyDialog(self.scene, item, {"|char|body": ["몸"]})
+        dialog = HierarchyDialog(session, self.scene, item, {"|char|body": ["몸"]})
         self.wait(lambda: dialog._nodes)
         self.assertEqual(list(dialog._nodes), ["|char", "|char|body", "|char|hand"])
         self.assertIn("|char|sword", dialog.missing.text())
@@ -143,13 +163,44 @@ class BackgroundTest(unittest.TestCase):
         dialog.search.setText("BOD")
         self.assertTrue(dialog._nodes["|char|hand"].isHidden())
         self.assertFalse(dialog._nodes["|char"].isHidden())
-        dialog._nodes["|char|body"].setCheckState(0, dialog._nodes["|char|hand"].checkState(0))
         dialog.replace.click()
-        self.assertEqual(sorted(dialog.objects), ["|char|body", "|char|hand"])
+        self.assertEqual(dialog.objects, ["|char|hand"])
+        self.assertIn("Loaded", window.scene_status.text())
+        self.assertIn("not in scene", window.objects.item(1).text())
+        window._edit(objects=dialog.objects)
 
-        cached = HierarchyDialog(self.scene, item, {})
-        self.assertIsNone(cached._run)
-        cached.reject()
+        for _ in range(2):  # exports go on in the same scene
+            window.export_all.click()
+            self.wait(lambda: window._run is None)
+            self.assertEqual(self.states(window), ["Done", "Done"])
+        self.assertEqual(len(opened), 1)
+
+        os.utime(self.scene, (1, 1))  # saved by someone else
+        window._refresh_scene_status()
+        self.assertIn("Changed on disk", window.scene_status.text())
+        window.export_all.click()
+        self.wait(lambda: window._run is None)
+        self.assertEqual(self.states(window), ["Done", "Done"])
+        self.assertEqual(len(opened), 2)
+
+        folder = session.folder
+        window.scene_button.click()
+        self.assertFalse(session.is_running() or folder.exists())
+        self.assertEqual(self.warnings, [])
+
+    def test_worker_crash(self):
+        session = MayaSession()
+        events = []
+        session.event.connect(events.append)
+        session.open(self.scene)
+        self.wait(lambda: session.nodes is not None)
+        session._process.kill()
+        self.wait(lambda: not session.is_running())
+        self.assertEqual(events[-1]["event"], "fatal")
+        self.assertTrue(session.error)
+        session.open(self.scene)  # and it recovers
+        self.wait(lambda: session.nodes is not None)
+        session.close()
 
 
 if __name__ == "__main__":

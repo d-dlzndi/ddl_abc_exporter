@@ -6,7 +6,7 @@ doAlembicExportArgList.mel.
 """
 import math
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from typing import List
 
 # Frame range modes. Values match the Alembic_exportCacheTimeRanges optionVar.
@@ -87,8 +87,17 @@ class AbcOptions:
 
     @classmethod
     def from_dict(cls, data):
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        """Unknown keys are ignored. Raises ValueError for a wrong type."""
+        options = cls()
+        for name, default in cls().to_dict().items():
+            value = data.get(name, default)
+            if isinstance(default, float) and type(value) is int:
+                value = float(value)
+            if type(value) is not type(default) or (
+                    isinstance(value, list) and not all(isinstance(v, str) for v in value)):
+                raise ValueError(f"옵션 값이 잘못되었습니다: {name} = {value!r}")
+            setattr(options, name, value)
+        return options
 
     def validate(self):
         """Raise OptionsError if AbcExport would reject these options."""

@@ -1,9 +1,22 @@
 """What the window needs from the Maya session it runs in, if any."""
 import os
 
+from PySide6 import QtCore
+
 from . import maya_ops
-from .options import ADVANCED_FLAGS, CALLBACKS, AbcOptions
+from .maya_install import (MAYA_VERSION, PLUGIN, find_mayapy, find_plugin,
+                           options_from_option_vars, read_option_vars, user_prefs_file)
 from .settings import prune_descendants
+
+
+def plugin_file_status():
+    """(usable, description) of AbcExport, judged by its file."""
+    if not find_mayapy():
+        return False, f"Maya {MAYA_VERSION}를 찾을 수 없습니다."
+    path = find_plugin()
+    if not path:
+        return False, f"Maya {MAYA_VERSION}에서 {PLUGIN}.mll을 찾을 수 없습니다."
+    return True, f"{PLUGIN} (export할 때 자동으로 불러옵니다)\n{path}"
 
 
 class StandaloneHost:
@@ -14,8 +27,19 @@ class StandaloneHost:
     def query_range(self, mode):
         return None
 
-    def missing(self, objects):
-        return []
+    def native_options(self):
+        """Maya's options as of the last time it saved its preferences.
+
+        Raises OSError if the preferences cannot be read.
+        """
+        documents = QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.DocumentsLocation)
+        text = user_prefs_file(documents).read_text(encoding="utf-8", errors="replace")
+        return options_from_option_vars(read_option_vars(text))
+
+    def plugin_status(self):
+        """(usable, description) of AbcExport."""
+        return plugin_file_status()
 
 
 class MayaHost:
@@ -108,35 +132,19 @@ class MayaHost:
     # -- options ----------------------------------------------------------
 
     def native_options(self):
-        """The options last used in Maya's own Alembic export dialog.
+        """The options last used in Maya's own Alembic export dialog."""
+        prefix = "Alembic_export"
+        names = [n for n in self.cmds.optionVar(list=True) if n.startswith(prefix)]
+        return options_from_option_vars(
+            {n[len(prefix):]: self.cmds.optionVar(query=n) for n in names})
 
-        Pre-roll is left out: Maya stores an absolute frame, which has no
-        meaning for items with their own ranges.
-        """
-        def get(name, default):
-            var = "Alembic_export" + name
-            if not self.cmds.optionVar(exists=var):
-                return default
-            value = self.cmds.optionVar(query=var)
-            if isinstance(value, (list, tuple)):  # one value per time range
-                return value[0] if value else default
-            return value
-
-        options = AbcOptions(
-            step=get("EvaluateEverys", 1.0),
-            sampleEnabled=bool(get("EnableFrameRelativeSamples", 0)),
-            sampleLow=get("LowFrameRelativeSamples", -0.2),
-            sampleHigh=get("HighFrameRelativeSamples", 0.2),
-            attrs=[a for a in get("Attr", "").split(",") if a],
-            attrPrefixes=[a for a in get("AttrPrefix", "").split(",") if a],
-        )
-        for name, _, _ in ADVANCED_FLAGS:
-            # optionVars capitalise the field name: uvWrite -> UVWrite.
-            var = "UVWrite" if name == "uvWrite" else name[0].upper() + name[1:]
-            setattr(options, name, bool(get(var, 0)))
-        for name, _, _ in CALLBACKS:
-            setattr(options, name, get(name[0].upper() + name[1:], ""))
-        return options
+    def plugin_status(self):
+        """(usable, description) of AbcExport. Does not load it."""
+        if not self.cmds.pluginInfo(PLUGIN, query=True, loaded=True):
+            return plugin_file_status()
+        path = self.cmds.pluginInfo(PLUGIN, query=True, path=True)
+        version = self.cmds.pluginInfo(PLUGIN, query=True, version=True)
+        return True, f"{PLUGIN} {version} (loaded)\n{path}"
 
 
 def detect_host():

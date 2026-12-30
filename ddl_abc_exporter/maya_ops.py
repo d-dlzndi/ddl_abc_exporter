@@ -1,8 +1,10 @@
 """Scene operations shared by the Maya window and the mayapy worker."""
 import os
 import time
+from dataclasses import replace
 
-from .options import CURRENT_FRAME, RENDER_SETTINGS, START_END, TIME_SLIDER, build_job
+from .maya_install import PLUGIN
+from .options import CURRENT_FRAME, RENDER_SETTINGS, TIME_SLIDER, build_job
 from .settings import DONE, EXPORTING, FAILED, SKIPPED, prune_descendants
 
 
@@ -31,22 +33,46 @@ def list_transforms():
     return [t for t in cmds.ls(type="transform", long=True) or [] if t not in startup]
 
 
-def export_item(item, options):
-    """Export one item. Returns the (start, end) that was written."""
+def load_plugin():
+    """Load AbcExport if needed. Raises RuntimeError if that is impossible."""
+    from maya import cmds
+    if not cmds.pluginInfo(PLUGIN, query=True, loaded=True):
+        try:
+            cmds.loadPlugin(PLUGIN, quiet=True)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"{PLUGIN} 플러그인을 불러올 수 없습니다. {str(error).strip()}") from error
+
+
+_frame_listener = None  # set while an item is being exported
+
+
+def report_frame(frame):
+    """Called by AbcExport for every frame it writes, through its MEL callback."""
+    if _frame_listener:
+        _frame_listener(frame)
+
+
+def _with_progress(options):
+    """Options that report each frame before running the user's own callback."""
+    call = f'python("import {__name__}; {__name__}.report_frame(#FRAME#)"); '
+    return replace(options, perFrameCallbackMel=call + options.perFrameCallbackMel)
+
+
+def export_item(item, options, frames):
+    """Export one item over the given (start, end)."""
     from maya import cmds
     missing = [o for o in item["objects"] if not cmds.objExists(o)]
     if missing:
         raise RuntimeError("Scene에 없는 Object: " + ", ".join(missing))
-    frames = (item["start"], item["end"])
-    if item["mode"] != START_END:
-        frames = query_range(item["mode"])
 
     path = item["path"]
     folder, name = os.path.split(path)
     # Write next to the target and swap at the end: a failed or stopped export
     # never damages the cache that is already there.
     temporary = f"{folder}/.{os.getpid()}_{name}"
-    job = build_job(options, *frames, temporary, prune_descendants(item["objects"]))
+    job = build_job(_with_progress(options), *frames, temporary,
+                    prune_descendants(item["objects"]))
     os.makedirs(folder, exist_ok=True)
     try:
         cmds.AbcExport(jobArg=job, verbose=options.verbose)
@@ -59,30 +85,41 @@ def export_item(item, options):
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
-    return frames
 
 
-def export_events(items, options, should_stop):
+def export_events(items, options, should_stop, on_progress):
     """Export items one by one, yielding an event dict before and after each.
 
-    A failed item is reported and the remaining items continue.
+    The first event is the plan, with the frame range of every item. Frames
+    within an item go to ``on_progress``, at most ten times a second. A failed
+    item is reported and the remaining items continue.
     """
-    from maya import cmds
-    if not cmds.pluginInfo("AbcExport", query=True, loaded=True):
-        cmds.loadPlugin("AbcExport", quiet=True)
-    for index, item in enumerate(items):
+    global _frame_listener
+    load_plugin()
+    ranges = [query_range(i["mode"]) or (i["start"], i["end"]) for i in items]
+    yield {"event": "plan", "ranges": ranges}
+    for index, (item, frames) in enumerate(zip(items, ranges)):
         if should_stop():
             for rest in range(index, len(items)):
                 yield {"event": "item", "index": rest, "status": SKIPPED}
             return
         yield {"event": "item", "index": index, "status": EXPORTING}
-        began = time.time()
-        event = {"event": "item", "index": index}
+        began = last = time.time()
+
+        def listen(frame, index=index):
+            nonlocal last
+            if time.time() - last >= 0.1:
+                last = time.time()
+                on_progress({"event": "progress", "index": index, "frame": frame})
+
+        event = {"event": "item", "index": index, "status": DONE}
+        _frame_listener = listen
         try:
-            event["start"], event["end"] = export_item(item, options)
-            event["status"] = DONE
+            export_item(item, options, frames)
         except Exception as error:  # one bad item must not end the batch
             event["status"] = FAILED
             event["message"] = str(error).strip() or repr(error)
+        finally:
+            _frame_listener = None
         event["seconds"] = time.time() - began
         yield event
